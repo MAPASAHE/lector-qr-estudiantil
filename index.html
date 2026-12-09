@@ -2,99 +2,169 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lector QR - DemoNotificador</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Escáner AR - Tiempo Real</title>
   <style>
-    body { font-family: Arial, sans-serif; text-align: center; padding: 20px; background-color: #f4f6f8; margin: 0; }
-    .card { background: white; max-width: 450px; margin: 0 auto; padding: 20px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
-    button { 
-      background-color: #007bff; color: white; border: none; padding: 14px 24px; 
-      font-size: 16px; font-weight: bold; border-radius: 8px; cursor: pointer; 
-      margin-top: 15px; width: 100%; box-sizing: border-box; 
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, sans-serif; }
+    body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+    
+    /* Contenedor a pantalla completa para efecto visor AR */
+    #ar-stage { position: relative; width: 100%; height: 100%; }
+    video, canvas {
+      position: absolute; top: 0; left: 0;
+      width: 100%; height: 100%; object-fit: cover;
     }
-    button:hover { background-color: #0056b3; }
-    #reader { width: 100%; margin-top: 15px; display: none; border-radius: 8px; overflow: hidden; }
-    #resultado { margin-top: 20px; font-weight: bold; line-height: 1.5; font-size: 15px; }
-    .exito { color: #28a745; }
-    .error { color: #dc3545; }
+    canvas { pointer-events: none; z-index: 2; }
+
+    /* Panel superior de estado */
+    #hud-top {
+      position: absolute; top: 16px; left: 16px; right: 16px; z-index: 3;
+      background: rgba(15, 23, 42, 0.8); backdrop-filter: blur(6px);
+      color: #f8fafc; padding: 12px 16px; border-radius: 12px;
+      border: 1px solid rgba(56, 189, 248, 0.4); font-size: 0.9rem;
+    }
   </style>
-  <script src="https://unpkg.com/html5-qrcode"></script>
 </head>
 <body>
-  <div class="card">
-    <h2>Lector QR - DemoNotificador</h2>
-    <p>Escanea la CURA del estudiante usando la cámara en vivo.</p>
-    
-    <button id="btnEscanear" onclick="iniciarCamaraVivo()">Activar Cámara en Vivo</button>
-    <div id="reader"></div>
-
-    <div id="resultado"></div>
+  <div id="ar-stage">
+    <div id="hud-top">Iniciando cámara AR...</div>
+    <video id="cam-video" playsinline muted autoplay></video>
+    <canvas id="ar-overlay"></canvas>
   </div>
 
   <script>
-    // Sustituye comillas por tu URL completa de Apps Script terminada en /exec
-    const URL_WEB_APP = "https://script.google.com/macros/s/AKfycbynIXbzp6uHEK2ng1uVMXnw9WPlhJZG47fcRMLx07gUDcbhN_FrlRCbmHxpombXt9Ge/exec";
+    // URL de implementación (/exec) de Google Apps Script
+    const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbxSLXzvBYJkAhbtX9fXrIMmRQHLsJDVa73y1ZxlUGsMY62UJiXrblqNuiaCwozfyzfgVg/exec';
 
-    let html5QrcodeScanner = null;
+    const video = document.getElementById('cam-video');
+    const canvas = document.getElementById('ar-overlay');
+    const ctx = canvas.getContext('2d');
+    const hudTop = document.getElementById('hud-top');
 
-    async function iniciarCamaraVivo() {
-      const divResultado = document.getElementById('resultado');
-      const readerDiv = document.getElementById('reader');
-      
-      divResultado.className = '';
-      divResultado.innerHTML = 'Iniciando cámara...';
-      readerDiv.style.display = 'block';
+    // Caché en memoria para evitar enviar el mismo QR decenas de veces por segundo
+    // Estructura: codigoQR -> { estado: 'procesando' | 'ok' | 'error', etiqueta: string, timestamp: number }
+    const registroQRs = new Map();
+    const COOLDOWN_MS = 10000; // Tiempo antes de permitir re-escanear el mismo código
+
+    let detector = null;
+
+    async function iniciarAR() {
+      if (!('BarcodeDetector' in window)) {
+        hudTop.textContent = 'Este navegador no soporta BarcodeDetector nativo para AR.';
+        return;
+      }
+
+      detector = new BarcodeDetector({ formats: ['qr_code'] });
 
       try {
-        if (!html5QrcodeScanner) {
-          html5QrcodeScanner = new Html5Qrcode("reader");
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        hudTop.textContent = 'Escáner AR Activo — Apunta a los códigos QR';
+        procesarCuadroAR();
+      } catch (err) {
+        hudTop.textContent = `Error de cámara: ${err.message}`;
+      }
+    }
+
+    async function procesarCuadroAR() {
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        // Sincroniza resolución interna del canvas con el video real
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
         }
 
-        await html5QrcodeScanner.start(
-          { facingMode: "environment" },
-          { fps: 10, qrbox: { width: 250, height: 250 } },
-          onScanSuccess
-        );
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        divResultado.innerHTML = '📷 Cámara activa. Apunta al código QR...';
+        try {
+          // detect() lee múltiples códigos QR simultáneamente en un solo cuadro
+          const codigos = await detector.detect(video);
+          const ahora = Date.now();
+
+          for (const qr of codigos) {
+            const valor = qr.rawValue;
+            let info = registroQRs.get(valor);
+
+            // Si es nuevo o ya expiró su tiempo de espera, lo enviamos a Google Apps Script
+            if (!info || (ahora - info.timestamp > COOLDOWN_MS && info.estado !== 'procesando')) {
+              info = { estado: 'procesando', etiqueta: 'Consultando GAS...', timestamp: ahora };
+              registroQRs.set(valor, info);
+              enviarAGoogleSheets(valor);
+            }
+
+            // Dibuja el marco y la etiqueta flotante sobre el QR en el video
+            dibujarElementoAR(qr.boundingBox, valor, info);
+          }
+        } catch (e) {
+          // Ignora errores transitorios de cuadros incompletos
+        }
+      }
+      requestAnimationFrame(procesarCuadroAR);
+    }
+
+    /**
+     * Renderiza la capa gráfica de Realidad Aumentada sobre las coordenadas exactas del QR.
+     */
+    function dibujarElementoAR(box, codigo, info) {
+      const colores = {
+        procesando: '#f59e0b', // Ámbar mientras responde GAS
+        ok: '#10b981',         // Verde cuando Sheets confirmó
+        error: '#ef4444'       // Rojo si hubo fallo
+      };
+      const color = colores[info.estado] || '#38bdf8';
+
+      // 1. Marco delimitador alrededor del QR
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 5;
+      ctx.strokeRect(box.x, box.y, box.width, box.height);
+
+      // 2. Cartel flotante superior con el resultado de Google Sheets
+      const texto = `${codigo} • ${info.etiqueta}`;
+      ctx.font = 'bold 18px system-ui, sans-serif';
+      const anchoTexto = ctx.measureText(texto).width + 20;
+      const altoCartel = 34;
+      const posY = Math.max(10, box.y - altoCartel - 8);
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.fillRect(box.x, posY, anchoTexto, altoCartel);
+
+      ctx.fillStyle = color;
+      ctx.fillText(texto, box.x + 10, posY + 23);
+    }
+
+    /**
+     * Envía el QR a Google Apps Script mediante POST sin preflight CORS.
+     */
+    async function enviarAGoogleSheets(codigo) {
+      try {
+        const respuesta = await fetch(GAS_API_URL, {
+          method: 'POST',
+          // text/plain evita que el navegador envíe OPTIONS (CORS) que GAS rechaza
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ codigo })
+        });
+
+        const data = await respuesta.json();
+        registroQRs.set(codigo, {
+          estado: data.exito ? 'ok' : 'error',
+          etiqueta: data.etiquetaAR || data.mensaje,
+          timestamp: Date.now()
+        });
       } catch (err) {
-        readerDiv.style.display = 'none';
-        divResultado.className = 'error';
-        divResultado.innerHTML = '❌ Error de cámara: ' + err;
+        registroQRs.set(codigo, {
+          estado: 'error',
+          etiqueta: 'Error de red con GAS',
+          timestamp: Date.now()
+        });
       }
     }
 
-    function onScanSuccess(decodedText) {
-      if (html5QrcodeScanner && html5QrcodeScanner.isScanning) {
-        html5QrcodeScanner.stop().then(() => {
-          document.getElementById('reader').style.display = 'none';
-          const divResultado = document.getElementById('resultado');
-          divResultado.className = '';
-          divResultado.innerHTML = '⏳ Código leído: <b>' + decodedText + '</b>. Procesando en DemoNotificador...';
-
-          fetch(`${URL_WEB_APP}?cura=${encodeURIComponent(decodedText)}`)
-            .then(response => response.json())
-            .then(res => {
-              if (res.exito) {
-                divResultado.className = 'exito';
-                divResultado.innerHTML = 
-                  '✔ Registro exitoso para: <b>' + res.estudiante + '</b><br>' +
-                  '📧 Correo enviado a: ' + res.correo + '<br><br>' +
-                  '<i>Abriendo WhatsApp...</i>';
-                
-                window.open(res.urlWhatsApp, '_blank');
-              } else {
-                divResultado.className = 'error';
-                divResultado.innerHTML = '❌ ' + res.mensaje;
-              }
-            })
-            .catch(err => {
-              divResultado.className = 'error';
-              divResultado.innerHTML = 'Error al conectar con el servidor: ' + err;
-            });
-        }).catch(err => console.error(err));
-      }
-    }
+    iniciarAR();
   </script>
 </body>
 </html>
